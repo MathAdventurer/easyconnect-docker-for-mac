@@ -1,0 +1,92 @@
+name: Bug report
+description: Report reproducible launcher, routing, or documentation behavior
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Redact all VPN credentials, cookies, internal domains, private host inventories, SSH keys, and organization-specific logs.**
+        For security issues, use private vulnerability reporting rather than this form.
+
+  - type: input
+    id: version
+    attributes:
+      label: Project version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Mac architecture
+      options:
+        - Apple Silicon (arm64)
+        - Intel (x86_64)
+        - Other / unknown
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "15.x"
+    validations:
+      required: true
+
+  - type: input
+    id: docker
+    attributes:
+      label: Docker Desktop version and EasyConnect image tag
+      placeholder: "Docker Desktop x.y.z; image tag 7.6.7"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: integration
+    attributes:
+      label: Integration path
+      multiple: true
+      options:
+        - Direct SOCKS5 test
+        - SSH / VS Code Remote-SSH
+        - Clash Party selective routing
+        - Termius or another per-app proxy
+        - noVNC / VNC login
+        - Other
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      description: Use example domains and addresses in place of private values.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and redacted output
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Safety checks
+      options:
+        - label: I removed passwords, tokens, cookies, SSH keys, and personal information.
+          required: true
+        - label: I replaced organization-specific hostnames and IPs with examples.
+          required: true
+        - label: I tested the real target with `easyconnect-mac test` or `http-test`, rather than relying only on a Clash latency indicator.
+          required: false

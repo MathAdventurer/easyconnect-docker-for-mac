@@ -1,0 +1,30 @@
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+config.local.env
+routes.local.conf
+
+# Logs and temporary outputs
+*.log
+*.pid
+.tmp/
+tmp/
+dist/
+coverage/
+
+# Generated packages
+*.zip
+*.tar.gz

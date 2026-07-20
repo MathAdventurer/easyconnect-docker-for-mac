@@ -1,0 +1,32 @@
+# Conceptual Mihomo YAML equivalent for clients without Clash Party JS overrides.
+# Adapt the SOCKS port and merge these entries into your own profile carefully.
+
+proxies:
+  - name: EasyConnect-SOCKS
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+    udp: false
+
+proxy-groups:
+  - name: EasyConnect-VPN
+    type: select
+    proxies:
+      - EasyConnect-SOCKS
+      - DIRECT
+
+rules:
+  # The EasyConnect gateway itself must not recurse through EasyConnect.
+  - DOMAIN,vpn.example.com,DIRECT
+
+  # Selected intranet resources.
+  - DOMAIN-SUFFIX,internal.example.com,EasyConnect-VPN
+  - IP-CIDR,10.50.10.11/32,EasyConnect-VPN,no-resolve
+  - IP-CIDR,10.50.10.12/32,EasyConnect-VPN,no-resolve
+  - IP-CIDR,10.60.20.30/32,EasyConnect-VPN,no-resolve
+
+  # Existing local networks stay local.
+  - IP-CIDR,192.168.50.0/24,DIRECT,no-resolve
+  - IP-CIDR,192.168.60.0/24,DIRECT,no-resolve
+
+  # Keep the rest of your original profile rules below these entries.

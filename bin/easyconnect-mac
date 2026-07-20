@@ -1,0 +1,1379 @@
+#!/usr/bin/env bash
+# easyconnect-docker-for-mac
+# A macOS launcher for running EasyConnect in Docker as loopback-only proxies.
+# It intentionally does not modify macOS routes, DNS, or system proxy settings.
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+VERSION="0.1.0"
+DEFAULT_CONTAINER_NAME="easyconnect-vpn"
+DEFAULT_IMAGE_TAG="7.6.7"
+DEFAULT_BASE_DIR="$HOME/.easyconnect-docker-for-mac"
+
+BASE_DIR="${EC_HOME:-$DEFAULT_BASE_DIR}"
+CONFIG_FILE="${EC_CONFIG_FILE:-$BASE_DIR/config.env}"
+ROUTES_FILE="${EC_ROUTES_FILE:-$BASE_DIR/routes.conf}"
+DATA_DIR="$BASE_DIR/root"
+STATE_FILE="$BASE_DIR/ports.env"
+VNC_PASSWORD_FILE="$BASE_DIR/vnc-password"
+CLASH_DIRECT_FILE="$BASE_DIR/clash-party-direct.js"
+CLASH_ROUTES_FILE="$BASE_DIR/clash-party-routes.js"
+
+SOCKS_START=11080
+SOCKS_END=11179
+HTTP_START=18888
+HTTP_END=18987
+VNC_START=15901
+VNC_END=15999
+NOVNC_START=16080
+NOVNC_END=16179
+WEB_LOGIN_PORT=54530
+
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_CYAN=""
+fi
+
+info() { printf '%s[INFO]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%s[ERR ]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<EOF
+${C_BOLD}easyconnect-mac ${VERSION}${C_RESET}
+
+Run EasyConnect in Docker on macOS and expose it only as local SOCKS5/HTTP/VNC endpoints.
+The script never accepts a VPN password and never changes macOS routes or system proxies.
+
+Usage:
+  easyconnect-mac configure [VPN_URL] [VPN_USER]
+  easyconnect-mac show-config
+  easyconnect-mac routes-init [FILE]
+
+  easyconnect-mac start
+  easyconnect-mac up                    Start and open the noVNC/VNC UI
+  easyconnect-mac stop | down
+  easyconnect-mac restart
+  easyconnect-mac recreate              Recreate container, keep EasyConnect data
+  easyconnect-mac status
+  easyconnect-mac open
+  easyconnect-mac logs
+
+  easyconnect-mac test HOST [PORT]
+  easyconnect-mac http-test URL
+  easyconnect-mac ssh-config ALIAS HOST USER [PORT]
+
+  easyconnect-mac clash-direct [OUTPUT]
+  easyconnect-mac clash-routes [ROUTES_FILE] [OUTPUT]
+  easyconnect-mac clash-info
+
+  easyconnect-mac diagnose
+  easyconnect-mac remove                Remove container, keep persistent data
+  easyconnect-mac purge                 Remove container and all persistent data
+  easyconnect-mac version
+
+Environment overrides:
+  EC_HOME=PATH
+  EC_CONFIG_FILE=PATH
+  EC_ROUTES_FILE=PATH
+  EC_VPN_URL=https://vpn.example.com
+  EC_VPN_USER=alice
+  EC_IMAGE_TAG=7.6.7
+  EC_IMAGE=hagb/docker-easyconnect@sha256:<digest>
+  EC_CONTAINER_NAME=easyconnect-vpn
+  EC_SOCKS_PORT=11080
+  EC_HTTP_PORT=18888
+  EC_VNC_PORT=15901
+  EC_NOVNC_PORT=16080
+  EC_ENABLE_HTTP=1
+  EC_ENABLE_NOVNC=1
+  EC_ENABLE_WEB_LOGIN=0
+  EC_RESTART_POLICY=unless-stopped
+  EC_DISABLE_PKG_VERSION_XML=auto
+  EC_ALLOW_REMOTE_DOCKER=0
+
+No VPN password variable is supported by design.
+EOF
+}
+
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+strip_outer_quotes() {
+  local value="$1"
+  case "$value" in
+    \"*\") value="${value#\"}"; value="${value%\"}" ;;
+    \'*\') value="${value#\'}"; value="${value%\'}" ;;
+  esac
+  printf '%s' "$value"
+}
+
+ensure_dirs() {
+  umask 077
+  mkdir -p "$BASE_DIR" "$DATA_DIR"
+  chmod 700 "$BASE_DIR" "$DATA_DIR" 2>/dev/null || true
+}
+
+# Config values. These are initialized before parsing so set -u remains safe.
+CFG_VPN_URL=""
+CFG_VPN_USER=""
+CFG_IMAGE_TAG=""
+CFG_IMAGE_REF=""
+CFG_CONTAINER_NAME=""
+CFG_RESTART_POLICY=""
+CFG_ENABLE_HTTP=""
+CFG_ENABLE_NOVNC=""
+CFG_ENABLE_WEB_LOGIN=""
+CFG_DISABLE_PKG_VERSION_XML=""
+CFG_VNC_SIZE=""
+CFG_SOCKS_PORT=""
+CFG_HTTP_PORT=""
+CFG_VNC_PORT=""
+CFG_NOVNC_PORT=""
+
+load_config_file() {
+  local file="$1" raw line key value
+  [[ -f "$file" ]] || return 0
+
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    raw="${raw%$'\r'}"
+    line="$(trim "$raw")"
+    [[ -z "$line" ]] && continue
+    case "$line" in \#*) continue ;; esac
+    [[ "$line" == *=* ]] || die "Invalid config line in $file: $raw"
+
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    value="$(strip_outer_quotes "$value")"
+
+    case "$key" in
+      VPN_URL) CFG_VPN_URL="$value" ;;
+      VPN_USER) CFG_VPN_USER="$value" ;;
+      IMAGE_TAG) CFG_IMAGE_TAG="$value" ;;
+      IMAGE_REF) CFG_IMAGE_REF="$value" ;;
+      CONTAINER_NAME) CFG_CONTAINER_NAME="$value" ;;
+      RESTART_POLICY) CFG_RESTART_POLICY="$value" ;;
+      ENABLE_HTTP) CFG_ENABLE_HTTP="$value" ;;
+      ENABLE_NOVNC) CFG_ENABLE_NOVNC="$value" ;;
+      ENABLE_WEB_LOGIN) CFG_ENABLE_WEB_LOGIN="$value" ;;
+      DISABLE_PKG_VERSION_XML) CFG_DISABLE_PKG_VERSION_XML="$value" ;;
+      VNC_SIZE) CFG_VNC_SIZE="$value" ;;
+      SOCKS_PORT) CFG_SOCKS_PORT="$value" ;;
+      HTTP_PORT) CFG_HTTP_PORT="$value" ;;
+      VNC_PORT) CFG_VNC_PORT="$value" ;;
+      NOVNC_PORT) CFG_NOVNC_PORT="$value" ;;
+      *) warn "Ignoring unknown config key '$key' in $file" ;;
+    esac
+  done < "$file"
+}
+
+apply_settings() {
+  VPN_URL="${EC_VPN_URL:-$CFG_VPN_URL}"
+  VPN_USER="${EC_VPN_USER:-$CFG_VPN_USER}"
+  IMAGE_TAG="${EC_IMAGE_TAG:-${CFG_IMAGE_TAG:-$DEFAULT_IMAGE_TAG}}"
+  IMAGE_REF="${EC_IMAGE:-$CFG_IMAGE_REF}"
+  CONTAINER_NAME="${EC_CONTAINER_NAME:-${CFG_CONTAINER_NAME:-$DEFAULT_CONTAINER_NAME}}"
+  RESTART_POLICY="${EC_RESTART_POLICY:-${CFG_RESTART_POLICY:-unless-stopped}}"
+  ENABLE_HTTP="${EC_ENABLE_HTTP:-${CFG_ENABLE_HTTP:-1}}"
+  ENABLE_NOVNC="${EC_ENABLE_NOVNC:-${CFG_ENABLE_NOVNC:-1}}"
+  ENABLE_WEB_LOGIN="${EC_ENABLE_WEB_LOGIN:-${CFG_ENABLE_WEB_LOGIN:-0}}"
+  DISABLE_PKG_VERSION_XML="${EC_DISABLE_PKG_VERSION_XML:-${CFG_DISABLE_PKG_VERSION_XML:-auto}}"
+  VNC_SIZE="${EC_VNC_SIZE:-${CFG_VNC_SIZE:-1280x720}}"
+
+  PIN_SOCKS_PORT="${EC_SOCKS_PORT:-$CFG_SOCKS_PORT}"
+  PIN_HTTP_PORT="${EC_HTTP_PORT:-$CFG_HTTP_PORT}"
+  PIN_VNC_PORT="${EC_VNC_PORT:-$CFG_VNC_PORT}"
+  PIN_NOVNC_PORT="${EC_NOVNC_PORT:-$CFG_NOVNC_PORT}"
+
+  if [[ -n "$IMAGE_REF" ]]; then
+    IMAGE="$IMAGE_REF"
+  else
+    IMAGE="hagb/docker-easyconnect:${IMAGE_TAG}"
+  fi
+}
+
+validate_bool() {
+  local value="$1" label="$2"
+  case "$value" in 0|1) ;; *) die "$label must be 0 or 1, got: $value" ;; esac
+}
+
+validate_port() {
+  local value="$1" label="$2"
+  [[ "$value" =~ ^[0-9]+$ ]] || die "$label must be an integer port, got: $value"
+  (( value >= 1 && value <= 65535 )) || die "$label must be between 1 and 65535, got: $value"
+}
+
+validate_host_port() {
+  local value="$1" label="$2"
+  validate_port "$value" "$label"
+  (( value >= 1024 )) || die "$label is a host listening port and must be >= 1024, got: $value"
+}
+
+validate_no_whitespace() {
+  local value="$1" label="$2"
+  [[ "$value" != *[[:space:]]* ]] || die "$label must not contain whitespace."
+}
+
+validate_settings() {
+  validate_bool "$ENABLE_HTTP" ENABLE_HTTP
+  validate_bool "$ENABLE_NOVNC" ENABLE_NOVNC
+  validate_bool "$ENABLE_WEB_LOGIN" ENABLE_WEB_LOGIN
+
+  case "$DISABLE_PKG_VERSION_XML" in auto|0|1) ;;
+    *) die "DISABLE_PKG_VERSION_XML must be auto, 0, or 1." ;;
+  esac
+
+  case "$RESTART_POLICY" in
+    no|always|unless-stopped|on-failure|on-failure:*) ;;
+    *) die "Unsupported RESTART_POLICY: $RESTART_POLICY" ;;
+  esac
+
+  [[ "$IMAGE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid IMAGE_TAG: $IMAGE_TAG"
+  if [[ -n "$IMAGE_REF" ]]; then
+    validate_no_whitespace "$IMAGE_REF" IMAGE_REF
+    [[ "$IMAGE_REF" != -* ]] || die "IMAGE_REF must not begin with '-'."
+  fi
+  [[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "Invalid CONTAINER_NAME: $CONTAINER_NAME"
+  [[ "$VNC_SIZE" =~ ^[0-9]+x[0-9]+$ ]] || die "VNC_SIZE must look like 1280x720."
+
+  [[ -z "$VPN_URL" ]] || validate_no_whitespace "$VPN_URL" VPN_URL
+  [[ -z "$VPN_USER" ]] || validate_no_whitespace "$VPN_USER" VPN_USER
+  [[ -z "$PIN_SOCKS_PORT" ]] || validate_host_port "$PIN_SOCKS_PORT" EC_SOCKS_PORT
+  [[ -z "$PIN_HTTP_PORT" ]] || validate_host_port "$PIN_HTTP_PORT" EC_HTTP_PORT
+  [[ -z "$PIN_VNC_PORT" ]] || validate_host_port "$PIN_VNC_PORT" EC_VNC_PORT
+  [[ -z "$PIN_NOVNC_PORT" ]] || validate_host_port "$PIN_NOVNC_PORT" EC_NOVNC_PORT
+}
+
+initialize_settings() {
+  load_config_file "$CONFIG_FILE"
+  apply_settings
+  validate_settings
+}
+
+normalize_vpn_url() {
+  local value="$1"
+  case "$value" in
+    *://*) printf '%s' "$value" ;;
+    *) printf 'https://%s' "$value" ;;
+  esac
+}
+
+gateway_host_from_url() {
+  local url="$1" authority host
+  [[ -n "$url" ]] || return 1
+  authority="${url#*://}"
+  authority="${authority%%/*}"
+  authority="${authority##*@}"
+
+  case "$authority" in
+    \[*\]*)
+      host="${authority#\[}"
+      host="${host%%\]*}"
+      ;;
+    *) host="${authority%%:*}" ;;
+  esac
+
+  host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  [[ -n "$host" ]] || return 1
+  printf '%s' "$host"
+}
+
+is_ipv4() {
+  local ip="$1" a b c d extra octet
+  IFS=. read -r a b c d extra <<< "$ip"
+  [[ -n "$a" && -n "$b" && -n "$c" && -n "$d" && -z "$extra" ]] || return 1
+  for octet in "$a" "$b" "$c" "$d"; do
+    [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#$octet >= 0 && 10#$octet <= 255 )) || return 1
+  done
+  return 0
+}
+
+is_domain() {
+  local value="$1"
+  [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+validate_cidr() {
+  local cidr="$1" ip prefix
+  [[ "$cidr" == */* ]] || return 1
+  ip="${cidr%/*}"
+  prefix="${cidr#*/}"
+  is_ipv4 "$ip" || return 1
+  [[ "$prefix" =~ ^[0-9]{1,2}$ ]] || return 1
+  (( prefix >= 0 && prefix <= 32 )) || return 1
+  return 0
+}
+
+write_config_file() {
+  local url="$1" user="$2"
+  ensure_dirs
+  umask 077
+  cat > "$CONFIG_FILE" <<EOF
+# Generated by easyconnect-mac. This file intentionally has no password field.
+VPN_URL=$url
+VPN_USER=$user
+IMAGE_TAG=$IMAGE_TAG
+IMAGE_REF=$IMAGE_REF
+CONTAINER_NAME=$CONTAINER_NAME
+RESTART_POLICY=$RESTART_POLICY
+ENABLE_HTTP=$ENABLE_HTTP
+ENABLE_NOVNC=$ENABLE_NOVNC
+ENABLE_WEB_LOGIN=$ENABLE_WEB_LOGIN
+DISABLE_PKG_VERSION_XML=$DISABLE_PKG_VERSION_XML
+VNC_SIZE=$VNC_SIZE
+SOCKS_PORT=$PIN_SOCKS_PORT
+HTTP_PORT=$PIN_HTTP_PORT
+VNC_PORT=$PIN_VNC_PORT
+NOVNC_PORT=$PIN_NOVNC_PORT
+EOF
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+write_routes_example() {
+  local file="$1"
+  mkdir -p "$(dirname "$file")"
+  umask 077
+  cat > "$file" <<'EOF'
+# Format: POLICY MATCH-TYPE VALUE
+# POLICY: VPN or DIRECT
+# MATCH-TYPE: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, IP, or IP-CIDR
+#
+# Rules are evaluated from top to bottom. Put specific VPN targets before
+# broader DIRECT subnets when they overlap.
+
+# Replace the values, then remove the leading "# " from the rules you need.
+# Only explicitly listed resources should use EasyConnect.
+# VPN DOMAIN-SUFFIX internal.example.com
+# VPN IP 10.50.10.11
+# VPN IP 10.50.10.12
+# VPN IP 10.60.20.30
+
+# Keep existing LAN services, NAS, Sunshine/Moonlight hosts, and other local
+# networks on the normal local route. Adapt these ranges to your environment.
+# DIRECT IP-CIDR 192.168.50.0/24
+# DIRECT IP-CIDR 192.168.60.0/24
+# DIRECT DOMAIN-SUFFIX home.arpa
+EOF
+  chmod 600 "$file" 2>/dev/null || true
+}
+
+prompt_with_default() {
+  local label="$1" default="$2" input
+  if [[ -n "$default" ]]; then
+    printf '%s [%s]: ' "$label" "$default" >&2
+  else
+    printf '%s: ' "$label" >&2
+  fi
+  IFS= read -r input
+  [[ -n "$input" ]] || input="$default"
+  printf '%s' "$input"
+}
+
+cmd_configure() {
+  local url="${1:-}" user="${2:-}" host
+
+  if [[ -z "$url" ]]; then
+    [[ -t 0 ]] || die "Usage: easyconnect-mac configure VPN_URL [VPN_USER]"
+    url="$(prompt_with_default 'EasyConnect gateway URL' "$VPN_URL")"
+  fi
+  if [[ -z "$user" && -t 0 ]]; then
+    user="$(prompt_with_default 'VPN username (optional)' "$VPN_USER")"
+  fi
+
+  [[ -n "$url" ]] || die "VPN URL must not be empty."
+  url="$(normalize_vpn_url "$url")"
+  validate_no_whitespace "$url" VPN_URL
+  [[ -z "$user" ]] || validate_no_whitespace "$user" VPN_USER
+
+  host="$(gateway_host_from_url "$url" || true)"
+  [[ -n "$host" ]] || die "Could not extract a gateway host from: $url"
+  if ! is_ipv4 "$host" && ! is_domain "$host"; then
+    die "Unsupported gateway host: $host"
+  fi
+
+  VPN_URL="$url"
+  VPN_USER="$user"
+  write_config_file "$VPN_URL" "$VPN_USER"
+  if [[ ! -f "$ROUTES_FILE" ]]; then
+    write_routes_example "$ROUTES_FILE"
+    info "Created route template: $ROUTES_FILE"
+  fi
+
+  info "Saved non-secret configuration to $CONFIG_FILE"
+  printf 'Gateway host: %s\n' "$host"
+  printf 'Next: easyconnect-mac start && easyconnect-mac open\n'
+}
+
+cmd_show_config() {
+  printf '%sConfiguration%s\n' "$C_BOLD" "$C_RESET"
+  printf '  config file:       %s\n' "$CONFIG_FILE"
+  printf '  routes file:       %s\n' "$ROUTES_FILE"
+  printf '  VPN URL:           %s\n' "${VPN_URL:-<not configured>}"
+  printf '  VPN user:          %s\n' "${VPN_USER:-<not configured>}"
+  printf '  image:             %s\n' "$IMAGE"
+  printf '  container:         %s\n' "$CONTAINER_NAME"
+  printf '  state directory:   %s\n' "$BASE_DIR"
+  printf '  HTTP/noVNC/web:    %s/%s/%s\n' "$ENABLE_HTTP" "$ENABLE_NOVNC" "$ENABLE_WEB_LOGIN"
+  printf '  pinned ports:      socks=%s http=%s vnc=%s novnc=%s\n' \
+    "${PIN_SOCKS_PORT:-auto}" "${PIN_HTTP_PORT:-auto}" \
+    "${PIN_VNC_PORT:-auto}" "${PIN_NOVNC_PORT:-auto}"
+  printf '  VPN password:      never stored by this project\n'
+}
+
+cmd_routes_init() {
+  local file="${1:-$ROUTES_FILE}"
+  if [[ -e "$file" ]]; then
+    die "$file already exists. Edit it, or remove it before reinitializing."
+  fi
+  write_routes_example "$file"
+  info "Created $file"
+}
+
+# State values.
+STATE_SOCKS_PORT=""
+STATE_HTTP_PORT=""
+STATE_VNC_PORT=""
+STATE_NOVNC_PORT=""
+STATE_WEB_LOGIN_MAPPED="0"
+
+load_state() {
+  local raw line key value
+  STATE_SOCKS_PORT=""
+  STATE_HTTP_PORT=""
+  STATE_VNC_PORT=""
+  STATE_NOVNC_PORT=""
+  STATE_WEB_LOGIN_MAPPED="0"
+  [[ -f "$STATE_FILE" ]] || return 0
+
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    line="$(trim "${raw%$'\r'}")"
+    [[ -z "$line" ]] && continue
+    case "$line" in \#*) continue ;; esac
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      SOCKS_PORT) STATE_SOCKS_PORT="$value" ;;
+      HTTP_PORT) STATE_HTTP_PORT="$value" ;;
+      VNC_PORT) STATE_VNC_PORT="$value" ;;
+      NOVNC_PORT) STATE_NOVNC_PORT="$value" ;;
+      WEB_LOGIN_MAPPED) STATE_WEB_LOGIN_MAPPED="$value" ;;
+    esac
+  done < "$STATE_FILE"
+}
+
+write_state() {
+  local socks="$1" http="$2" vnc="$3" novnc="$4" web="$5"
+  ensure_dirs
+  umask 077
+  cat > "$STATE_FILE" <<EOF
+SOCKS_PORT=$socks
+HTTP_PORT=$http
+VNC_PORT=$vnc
+NOVNC_PORT=$novnc
+WEB_LOGIN_MAPPED=$web
+IMAGE=$IMAGE
+CONTAINER_NAME=$CONTAINER_NAME
+EOF
+  chmod 600 "$STATE_FILE" 2>/dev/null || true
+}
+
+container_exists() {
+  docker inspect "$CONTAINER_NAME" >/dev/null 2>&1
+}
+
+container_running() {
+  [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == "true" ]]
+}
+
+docker_ready() {
+  docker info >/dev/null 2>&1
+}
+
+check_local_docker_endpoint() {
+  local endpoint="${DOCKER_HOST:-}" context="" os_type=""
+  if [[ -z "$endpoint" ]]; then
+    context="$(docker context show 2>/dev/null || true)"
+    if [[ -n "$context" ]]; then
+      endpoint="$(docker context inspect "$context" --format '{{(index .Endpoints "docker").Host}}' 2>/dev/null || true)"
+    fi
+  fi
+
+  if [[ -n "$endpoint" ]]; then
+    case "$endpoint" in
+      unix://*|npipe://*|tcp://127.0.0.1:*|tcp://localhost:*) ;;
+      *)
+        if [[ "${EC_ALLOW_REMOTE_DOCKER:-0}" != "1" ]]; then
+          die "Docker endpoint appears remote: $endpoint. Set EC_ALLOW_REMOTE_DOCKER=1 only if this is intentional."
+        fi
+        ;;
+    esac
+  fi
+
+  os_type="$(docker info --format '{{.OSType}}' 2>/dev/null || true)"
+  if [[ -n "$os_type" && "$os_type" != "linux" ]]; then
+    die "The EasyConnect image requires Linux containers; Docker OSType=$os_type."
+  fi
+}
+
+ensure_docker() {
+  have docker || die "docker was not found. Install and start Docker Desktop first."
+  if docker_ready; then
+    check_local_docker_endpoint
+    return 0
+  fi
+
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    die "Docker daemon is not running."
+  fi
+
+  info "Docker daemon is not ready; starting Docker Desktop..."
+  if docker desktop status >/dev/null 2>&1; then
+    docker desktop start >/dev/null 2>&1 || true
+  elif [[ -d /Applications/Docker.app ]]; then
+    open -gja Docker >/dev/null 2>&1 || open -a Docker >/dev/null 2>&1 || true
+  fi
+
+  local i=0
+  while (( i < 90 )); do
+    if docker_ready; then
+      check_local_docker_endpoint
+      return 0
+    fi
+    sleep 2
+    i=$((i + 1))
+  done
+  die "Docker Desktop did not become ready. Start it from the menu bar and retry."
+}
+
+port_listening() {
+  local port="$1"
+  if have lsof; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+  elif have nc; then
+    nc -z 127.0.0.1 "$port" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+port_bindable() {
+  local port="$1"
+  if have python3; then
+    python3 - "$port" >/dev/null 2>&1 <<'PYPORT'
+import socket
+import sys
+
+port = int(sys.argv[1])
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.bind(("127.0.0.1", port))
+except OSError:
+    raise SystemExit(1)
+finally:
+    sock.close()
+PYPORT
+  else
+    if port_listening "$port"; then
+      return 1
+    fi
+    return 0
+  fi
+}
+
+show_listener() {
+  local port="$1"
+  if have lsof; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR==1 || NR==2 {print}' || true
+  else
+    printf 'TCP port %s is already in use.\n' "$port"
+  fi
+}
+
+pick_port() {
+  local explicit="$1" start="$2" end="$3" label="$4" port
+  if [[ -n "$explicit" ]]; then
+    validate_host_port "$explicit" "$label"
+    if ! port_bindable "$explicit"; then
+      warn "$label=$explicit cannot be bound:"
+      show_listener "$explicit"
+      die "Choose another port or leave $label empty for automatic selection."
+    fi
+    printf '%s' "$explicit"
+    return 0
+  fi
+
+  port="$start"
+  while (( port <= end )); do
+    if port_bindable "$port"; then
+      printf '%s' "$port"
+      return 0
+    fi
+    port=$((port + 1))
+  done
+  die "No free loopback port found in $start-$end."
+}
+
+scan_proxy_conflicts() {
+  local port summary
+  printf '\n%sProxy and port preflight%s\n' "$C_BOLD" "$C_RESET"
+  if have pgrep && pgrep -fil 'clash|mihomo' >/dev/null 2>&1; then
+    pgrep -fil 'clash|mihomo' | sed 's/^/  /' || true
+  else
+    printf '  No Clash/Mihomo process found by name (it may still be running).\n'
+  fi
+
+  for port in 1080 5901 7890 7891 7892 7893 7894 8888 9090 1053; do
+    if port_listening "$port"; then
+      printf '  TCP %-5s occupied: ' "$port"
+      if have lsof; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {printf "%s(pid=%s)\n",$1,$2}' || printf '\n'
+      else
+        printf 'yes\n'
+      fi
+    fi
+  done
+
+  if [[ "$(uname -s)" == "Darwin" ]] && have scutil; then
+    summary="$(scutil --proxy 2>/dev/null | awk '/HTTPEnable|HTTPPort|HTTPProxy|HTTPSEnable|SOCKSEnable|SOCKSPort|SOCKSProxy/ {gsub(/^ +/,""); print}' | tr '\n' ' ' || true)"
+    [[ -n "$summary" ]] && printf '  macOS system proxy: %s\n' "$summary"
+  fi
+  printf '  EasyConnect endpoints will bind only to 127.0.0.1 on auto-selected high ports.\n\n'
+}
+
+resolve_gateway_hint() {
+  local host ips=""
+  [[ -n "$VPN_URL" ]] || return 0
+  host="$(gateway_host_from_url "$VPN_URL" || true)"
+  [[ -n "$host" ]] || return 0
+  is_ipv4 "$host" && { printf '  Gateway is an IP address: %s\n' "$host"; return 0; }
+
+  if [[ "$(uname -s)" == "Darwin" ]] && have dscacheutil; then
+    ips="$(dscacheutil -q host -a name "$host" 2>/dev/null | awk '/ip_address:/ {print $2}' | sort -u | tr '\n' ' ' || true)"
+  elif have getent; then
+    ips="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+  fi
+  [[ -n "$ips" ]] && printf '  Gateway DNS result: %s\n' "$ips"
+  if printf '%s' "$ips" | grep -Eq '(^|[[:space:]])198\.18\.'; then
+    warn "The gateway resolved into a common Mihomo fake-IP range. Generate and apply the Clash Party direct override."
+  fi
+}
+
+generate_vnc_password() {
+  if [[ -s "$VNC_PASSWORD_FILE" ]]; then
+    VNC_PASSWORD="$(tr -d '\r\n' < "$VNC_PASSWORD_FILE" | cut -c1-8)"
+  else
+    ensure_dirs
+    if have openssl; then
+      VNC_PASSWORD="$(openssl rand -hex 4)"
+    elif have python3; then
+      VNC_PASSWORD="$(python3 - <<'PY'
+import secrets
+print(secrets.token_hex(4))
+PY
+)"
+    else
+      VNC_PASSWORD="$(date +%s | cksum | awk '{print substr($1,1,8)}')"
+    fi
+    printf '%s\n' "$VNC_PASSWORD" > "$VNC_PASSWORD_FILE"
+    chmod 600 "$VNC_PASSWORD_FILE" 2>/dev/null || true
+  fi
+  [[ -n "$VNC_PASSWORD" ]] || die "Could not generate a VNC password."
+}
+
+pull_image() {
+  info "Checking image: $IMAGE"
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+}
+
+show_endpoints() {
+  load_state
+  printf '\n%sLocal endpoints%s\n' "$C_BOLD" "$C_RESET"
+  printf '  SOCKS5       socks5h://127.0.0.1:%s\n' "${STATE_SOCKS_PORT:-unknown}"
+  if [[ -n "$STATE_HTTP_PORT" && "$STATE_HTTP_PORT" != "0" ]]; then
+    printf '  HTTP proxy   http://127.0.0.1:%s\n' "$STATE_HTTP_PORT"
+  fi
+  printf '  VNC          127.0.0.1:%s\n' "${STATE_VNC_PORT:-unknown}"
+  if [[ -n "$STATE_NOVNC_PORT" && "$STATE_NOVNC_PORT" != "0" ]]; then
+    printf '  noVNC        http://127.0.0.1:%s/\n' "$STATE_NOVNC_PORT"
+  fi
+  if [[ "$STATE_WEB_LOGIN_MAPPED" == "1" ]]; then
+    printf '  Web callback https://127.0.0.1:%s/\n' "$WEB_LOGIN_PORT"
+  fi
+  printf '  State dir    %s\n' "$BASE_DIR"
+}
+
+print_login_hint() {
+  cat <<EOF
+
+${C_BOLD}Login${C_RESET}
+  1. Run: easyconnect-mac open
+  2. Enter the EasyConnect gateway in the GUI: ${VPN_URL:-<configure it first>}
+  3. Enter the VPN username in the GUI: ${VPN_USER:-<enter manually>}
+  4. Enter the current VPN password only inside EasyConnect. This project never reads or stores it.
+
+After login, test an intranet endpoint:
+  easyconnect-mac test 10.50.10.11 22
+EOF
+}
+
+create_container() {
+  local socks_port http_port vnc_port novnc_port web_mapped arch output i
+  ensure_dirs
+  scan_proxy_conflicts
+  resolve_gateway_hint
+
+  socks_port="$(pick_port "$PIN_SOCKS_PORT" "$SOCKS_START" "$SOCKS_END" EC_SOCKS_PORT)"
+  if [[ "$ENABLE_HTTP" == "1" ]]; then
+    http_port="$(pick_port "$PIN_HTTP_PORT" "$HTTP_START" "$HTTP_END" EC_HTTP_PORT)"
+  else
+    http_port=0
+  fi
+  vnc_port="$(pick_port "$PIN_VNC_PORT" "$VNC_START" "$VNC_END" EC_VNC_PORT)"
+  if [[ "$ENABLE_NOVNC" == "1" ]]; then
+    novnc_port="$(pick_port "$PIN_NOVNC_PORT" "$NOVNC_START" "$NOVNC_END" EC_NOVNC_PORT)"
+  else
+    novnc_port=0
+  fi
+
+  web_mapped=0
+  if [[ "$ENABLE_WEB_LOGIN" == "1" ]]; then
+    if port_bindable "$WEB_LOGIN_PORT"; then
+      web_mapped=1
+    else
+      warn "Optional browser callback port 54530 is unavailable; continuing without it."
+      show_listener "$WEB_LOGIN_PORT"
+    fi
+  fi
+
+  generate_vnc_password
+  pull_image
+  arch="$(uname -m)"
+
+  build_run_args() {
+    RUN_ARGS=(
+      docker run -d
+      --name "$CONTAINER_NAME"
+      --hostname easyconnect
+      --restart "$RESTART_POLICY"
+      --device /dev/net/tun
+      --cap-add NET_ADMIN
+      --shm-size 256m
+      --label "io.github.easyconnect-docker-for-mac.managed=true"
+      --label "io.github.easyconnect-docker-for-mac.version=$VERSION"
+      -e "PASSWORD=$VNC_PASSWORD"
+      -e "URLWIN=1"
+      -e "VNC_SIZE=$VNC_SIZE"
+      -e "HTTP_PROXY="
+      -e "HTTPS_PROXY="
+      -e "ALL_PROXY="
+      -e "http_proxy="
+      -e "https_proxy="
+      -e "all_proxy="
+      -e "NO_PROXY=*"
+      -e "no_proxy=*"
+      -v "$DATA_DIR:/root"
+      -p "127.0.0.1:${socks_port}:1080"
+      -p "127.0.0.1:${vnc_port}:5901"
+    )
+
+    if [[ "$ENABLE_HTTP" == "1" ]]; then
+      RUN_ARGS+=( -p "127.0.0.1:${http_port}:8888" )
+    fi
+    if [[ "$ENABLE_NOVNC" == "1" ]]; then
+      RUN_ARGS+=( -e "USE_NOVNC=1" -p "127.0.0.1:${novnc_port}:8080" )
+    fi
+    if [[ "$web_mapped" == "1" ]]; then
+      RUN_ARGS+=( -p "127.0.0.1:${WEB_LOGIN_PORT}:54530" )
+    fi
+    case "$DISABLE_PKG_VERSION_XML" in
+      1) RUN_ARGS+=( -e "DISABLE_PKG_VERSION_XML=1" ) ;;
+      auto)
+        case "$arch" in arm64|aarch64) RUN_ARGS+=( -e "DISABLE_PKG_VERSION_XML=1" ) ;; esac
+        ;;
+    esac
+    RUN_ARGS+=( "$IMAGE" )
+  }
+
+  run_once() {
+    build_run_args
+    "${RUN_ARGS[@]}" 2>&1
+  }
+
+  info "Creating container without changing macOS routes, DNS, or system proxy settings."
+  if ! output="$(run_once)"; then
+    if [[ "$web_mapped" == "1" ]] && printf '%s' "$output" | grep -qi '54530'; then
+      warn "Docker rejected optional port 54530; removing the failed container and retrying without web callback mapping."
+      docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+      web_mapped=0
+      if ! output="$(run_once)"; then
+        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        err "$output"
+        exit 1
+      fi
+    else
+      docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+      err "$output"
+      if printf '%s' "$output" | grep -qiE '/dev/net/tun|no such file|device information'; then
+        cat >&2 <<'EOF'
+Docker could not provide /dev/net/tun. Restart Docker Desktop and test:
+  docker run --rm --device /dev/net/tun alpine:3.20 ls -l /dev/net/tun
+EOF
+      fi
+      exit 1
+    fi
+  fi
+
+  write_state "$socks_port" "$http_port" "$vnc_port" "$novnc_port" "$web_mapped"
+  printf '  Container ID: %s\n' "$output"
+
+  i=0
+  while (( i < 30 )); do
+    if port_listening "$vnc_port"; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+
+  show_endpoints
+  print_login_hint
+}
+
+cmd_start() {
+  ensure_docker
+  ensure_dirs
+  if container_exists; then
+    if container_running; then
+      info "Container is already running."
+      show_endpoints
+      return 0
+    fi
+
+    info "Starting existing container."
+    local output
+    if ! output="$(docker start "$CONTAINER_NAME" 2>&1)"; then
+      err "$output"
+      if printf '%s' "$output" | grep -qiE 'address already in use|port is already allocated|ports are not available|54530'; then
+        warn "A saved host port is no longer available. Recreating the container while preserving EasyConnect data."
+        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        create_container
+        return 0
+      fi
+      die "Could not start the existing container. Run 'easyconnect-mac recreate' after reviewing the error."
+    fi
+    show_endpoints
+    return 0
+  fi
+  create_container
+}
+
+cmd_up() {
+  cmd_start
+  cmd_open
+}
+
+cmd_stop() {
+  ensure_docker
+  if container_exists; then
+    docker stop "$CONTAINER_NAME" >/dev/null
+    info "Container stopped. Persistent data remains in $DATA_DIR"
+  else
+    info "Container does not exist."
+  fi
+}
+
+cmd_restart() {
+  ensure_docker
+  container_exists || die "Container does not exist; run 'easyconnect-mac start'."
+  docker restart "$CONTAINER_NAME" >/dev/null
+  info "Container restarted."
+  show_endpoints
+}
+
+cmd_recreate() {
+  ensure_docker
+  ensure_dirs
+  if container_exists; then
+    docker rm -f "$CONTAINER_NAME" >/dev/null
+  fi
+  create_container
+}
+
+cmd_status() {
+  ensure_docker
+  ensure_dirs
+  load_state
+  if ! container_exists; then
+    warn "Container does not exist."
+    [[ -f "$STATE_FILE" ]] && show_endpoints
+    return 1
+  fi
+
+  local running image status
+  running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME")"
+  image="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME")"
+  status="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME")"
+  printf '%sContainer%s\n' "$C_BOLD" "$C_RESET"
+  printf '  name:    %s\n  image:   %s\n  status:  %s (running=%s)\n' "$CONTAINER_NAME" "$image" "$status" "$running"
+  show_endpoints
+  printf '\nPublished ports:\n'
+  docker port "$CONTAINER_NAME" 2>/dev/null | sed 's/^/  /' || true
+  printf '\nVPN interfaces inside container:\n'
+  docker exec "$CONTAINER_NAME" sh -lc '(ip -brief addr 2>/dev/null || busybox ifconfig 2>/dev/null || ifconfig 2>/dev/null) | grep -E "tun|utun|eth|lo"' 2>/dev/null | sed 's/^/  /' || true
+}
+
+cmd_open() {
+  ensure_docker
+  container_running || die "Container is not running; run 'easyconnect-mac start'."
+  load_state
+
+  if have pbcopy && [[ -s "$VNC_PASSWORD_FILE" ]]; then
+    pbcopy < "$VNC_PASSWORD_FILE"
+    info "The local VNC password was copied to the clipboard. It is not the VPN password."
+  fi
+
+  if [[ -n "$STATE_NOVNC_PORT" && "$STATE_NOVNC_PORT" != "0" ]]; then
+    local url="http://127.0.0.1:${STATE_NOVNC_PORT}/"
+    info "Opening $url"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      open "$url"
+    elif have xdg-open; then
+      xdg-open "$url" >/dev/null 2>&1 &
+    else
+      printf '%s\n' "$url"
+    fi
+  else
+    local vnc_url="vnc://127.0.0.1:${STATE_VNC_PORT}"
+    info "Opening $vnc_url"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      open "$vnc_url"
+    else
+      printf '%s\n' "$vnc_url"
+    fi
+  fi
+  printf 'EasyConnect gateway: %s\nVPN username: %s\n' "${VPN_URL:-<enter manually>}" "${VPN_USER:-<enter manually>}"
+}
+
+cmd_logs() {
+  ensure_docker
+  container_exists || die "Container does not exist."
+  docker logs -f --tail 200 "$CONTAINER_NAME"
+}
+
+require_socks_state() {
+  load_state
+  [[ -n "$STATE_SOCKS_PORT" ]] || die "SOCKS port state is unavailable. Run 'easyconnect-mac start' first."
+  validate_host_port "$STATE_SOCKS_PORT" STATE_SOCKS_PORT
+}
+
+cmd_test() {
+  local host="${1:-}" port="${2:-22}"
+  [[ -n "$host" ]] || die "Usage: easyconnect-mac test HOST [PORT]"
+  validate_port "$port" PORT
+  ensure_docker
+  container_running || die "Container is not running."
+  require_socks_state
+  have nc || die "nc/netcat was not found. macOS normally provides /usr/bin/nc."
+
+  info "Testing $host:$port through SOCKS5 127.0.0.1:$STATE_SOCKS_PORT"
+  if nc -vz -w 10 -X 5 -x "127.0.0.1:${STATE_SOCKS_PORT}" "$host" "$port"; then
+    info "Target port is reachable through EasyConnect."
+  else
+    cat >&2 <<EOF
+Test failed. Check:
+  1. EasyConnect GUI shows an active VPN session.
+  2. HOST and PORT are correct.
+  3. Your VPN account is authorized for the target.
+  4. Run 'easyconnect-mac diagnose'.
+EOF
+    return 1
+  fi
+}
+
+cmd_http_test() {
+  local url="${1:-}"
+  [[ -n "$url" ]] || die "Usage: easyconnect-mac http-test URL"
+  ensure_docker
+  container_running || die "Container is not running."
+  require_socks_state
+  have curl || die "curl was not found."
+
+  info "Requesting $url through SOCKS5 with remote DNS resolution."
+  curl -vIL \
+    --connect-timeout 15 \
+    --max-time 30 \
+    --socks5-hostname "127.0.0.1:${STATE_SOCKS_PORT}" \
+    "$url"
+}
+
+cmd_ssh_config() {
+  local alias_name="${1:-}" host="${2:-}" user="${3:-}" port="${4:-22}"
+  [[ -n "$alias_name" && -n "$host" && -n "$user" ]] || die "Usage: easyconnect-mac ssh-config ALIAS HOST USER [PORT]"
+  validate_port "$port" PORT
+  require_socks_state
+  cat <<EOF
+Host $alias_name
+    HostName $host
+    User $user
+    Port $port
+    ProxyCommand /usr/bin/nc -X 5 -x 127.0.0.1:$STATE_SOCKS_PORT %h %p
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+EOF
+}
+
+require_gateway() {
+  [[ -n "$VPN_URL" ]] || die "VPN_URL is not configured. Run 'easyconnect-mac configure'."
+  GATEWAY_HOST="$(gateway_host_from_url "$VPN_URL" || true)"
+  [[ -n "$GATEWAY_HOST" ]] || die "Could not extract the gateway host from $VPN_URL"
+  if is_ipv4 "$GATEWAY_HOST"; then
+    GATEWAY_RULE="IP-CIDR,${GATEWAY_HOST}/32,DIRECT,no-resolve"
+    GATEWAY_FAKE_FILTER=""
+  elif is_domain "$GATEWAY_HOST"; then
+    GATEWAY_RULE="DOMAIN,${GATEWAY_HOST},DIRECT"
+    GATEWAY_FAKE_FILTER="$GATEWAY_HOST"
+  else
+    die "Unsupported gateway host: $GATEWAY_HOST"
+  fi
+}
+
+write_clash_direct_js() {
+  local output="$1"
+  require_gateway
+  mkdir -p "$(dirname "$output")"
+  umask 077
+  cat > "$output" <<EOF
+// Generated by easyconnect-mac. Re-run after changing VPN_URL.
+function main(config) {
+  const gatewayRule = "$GATEWAY_RULE";
+  const gatewayDomain = "${GATEWAY_FAKE_FILTER}";
+
+  if (!Array.isArray(config.rules)) config.rules = [];
+  config.rules = config.rules.filter((rule) => rule !== gatewayRule);
+  config.rules.unshift(gatewayRule);
+
+  if (gatewayDomain) {
+    if (!config.dns || typeof config.dns !== "object") config.dns = {};
+    if (!Array.isArray(config.dns["fake-ip-filter"])) {
+      config.dns["fake-ip-filter"] = [];
+    }
+    config.dns["fake-ip-filter"] = config.dns["fake-ip-filter"].filter(
+      (item) => item !== gatewayDomain && item !== "+" + gatewayDomain
+    );
+    config.dns["fake-ip-filter"].unshift(gatewayDomain);
+  }
+
+  return config;
+}
+EOF
+  chmod 600 "$output" 2>/dev/null || true
+}
+
+cmd_clash_direct() {
+  local output="${1:-$CLASH_DIRECT_FILE}"
+  write_clash_direct_js "$output"
+  info "Generated Clash Party direct override: $output"
+  cat <<EOF
+Import this JavaScript in Clash Party's Override page and attach it to the active profile.
+It only keeps the EasyConnect bootstrap gateway DIRECT and outside fake-IP DNS.
+EOF
+}
+
+COMPILED_RULES=()
+
+compile_routes() {
+  local file="$1" raw line policy match_type value extra normalized_policy normalized_type destination rule line_no=0
+  [[ -f "$file" ]] || die "Routes file not found: $file"
+  COMPILED_RULES=()
+
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    line_no=$((line_no + 1))
+    raw="${raw%$'\r'}"
+    line="${raw%%#*}"
+    line="$(trim "$line")"
+    [[ -z "$line" ]] && continue
+
+    policy=""; match_type=""; value=""; extra=""
+    IFS=$' \t' read -r policy match_type value extra <<EOF
+$line
+EOF
+    [[ -n "$policy" && -n "$match_type" && -n "$value" && -z "$extra" ]] || \
+      die "Invalid route at $file:$line_no. Expected: POLICY MATCH-TYPE VALUE"
+
+    normalized_policy="$(printf '%s' "$policy" | tr '[:lower:]' '[:upper:]')"
+    normalized_type="$(printf '%s' "$match_type" | tr '[:lower:]' '[:upper:]')"
+
+    case "$normalized_policy" in
+      VPN) destination="EasyConnect-VPN" ;;
+      DIRECT) destination="DIRECT" ;;
+      *) die "Invalid policy '$policy' at $file:$line_no; use VPN or DIRECT." ;;
+    esac
+
+    case "$normalized_type" in
+      HOST) normalized_type="DOMAIN" ;;
+      CIDR) normalized_type="IP-CIDR" ;;
+    esac
+
+    case "$normalized_type" in
+      DOMAIN)
+        [[ "$value" != *','* && "$value" != *[[:space:]]* ]] || die "Invalid DOMAIN at $file:$line_no"
+        value="${value#+.}"
+        is_domain "$value" || die "Invalid DOMAIN '$value' at $file:$line_no"
+        rule="DOMAIN,$value,$destination"
+        ;;
+      DOMAIN-SUFFIX)
+        value="${value#+.}"
+        value="${value#.}"
+        [[ "$value" != *','* && "$value" != *[[:space:]]* ]] || die "Invalid DOMAIN-SUFFIX at $file:$line_no"
+        is_domain "$value" || die "Invalid DOMAIN-SUFFIX '$value' at $file:$line_no"
+        rule="DOMAIN-SUFFIX,$value,$destination"
+        ;;
+      DOMAIN-KEYWORD)
+        [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid DOMAIN-KEYWORD '$value' at $file:$line_no"
+        rule="DOMAIN-KEYWORD,$value,$destination"
+        ;;
+      IP)
+        is_ipv4 "$value" || die "Invalid IPv4 address '$value' at $file:$line_no"
+        rule="IP-CIDR,$value/32,$destination,no-resolve"
+        ;;
+      IP-CIDR)
+        validate_cidr "$value" || die "Invalid IPv4 CIDR '$value' at $file:$line_no"
+        rule="IP-CIDR,$value,$destination,no-resolve"
+        if [[ "$normalized_policy" == "VPN" && "$value" == "10.0.0.0/8" ]]; then
+          warn "$file:$line_no routes all 10.0.0.0/8 through the VPN; this can capture unrelated LAN, Docker, VM, and streaming traffic."
+        fi
+        ;;
+      *) die "Unsupported match type '$match_type' at $file:$line_no" ;;
+    esac
+
+    COMPILED_RULES[${#COMPILED_RULES[@]}]="$rule"
+  done < "$file"
+
+  [[ "${#COMPILED_RULES[@]}" -gt 0 ]] || die "No routes were found in $file"
+}
+
+write_clash_routes_js() {
+  local routes="$1" output="$2" rule
+  require_gateway
+  require_socks_state
+  compile_routes "$routes"
+  mkdir -p "$(dirname "$output")"
+  umask 077
+
+  {
+    cat <<EOF
+// Generated by easyconnect-mac. Re-run after changing routes or the SOCKS port.
+function main(config) {
+  const nodeName = "EasyConnect-SOCKS";
+  const groupName = "EasyConnect-VPN";
+  const gatewayRule = "$GATEWAY_RULE";
+  const gatewayDomain = "${GATEWAY_FAKE_FILTER}";
+  const routeRules = [
+EOF
+    for rule in "${COMPILED_RULES[@]}"; do
+      printf '    "%s",\n' "$rule"
+    done
+    cat <<EOF
+  ];
+
+  if (!Array.isArray(config.proxies)) config.proxies = [];
+  config.proxies = config.proxies.filter(
+    (proxy) => !proxy || proxy.name !== nodeName
+  );
+  config.proxies.push({
+    name: nodeName,
+    type: "socks5",
+    server: "127.0.0.1",
+    port: $STATE_SOCKS_PORT,
+    udp: false
+  });
+
+  if (!Array.isArray(config["proxy-groups"])) config["proxy-groups"] = [];
+  config["proxy-groups"] = config["proxy-groups"].filter(
+    (group) => !group || group.name !== groupName
+  );
+  config["proxy-groups"].push({
+    name: groupName,
+    type: "select",
+    proxies: [nodeName, "DIRECT"]
+  });
+
+  if (!Array.isArray(config.rules)) config.rules = [];
+  config.rules = config.rules.filter((rule) => {
+    if (typeof rule !== "string") return true;
+    if (rule === gatewayRule) return false;
+    if (routeRules.includes(rule)) return false;
+    if (rule.includes("," + groupName)) return false;
+    return true;
+  });
+  config.rules = [gatewayRule, ...routeRules, ...config.rules];
+
+  if (gatewayDomain) {
+    if (!config.dns || typeof config.dns !== "object") config.dns = {};
+    if (!Array.isArray(config.dns["fake-ip-filter"])) {
+      config.dns["fake-ip-filter"] = [];
+    }
+    config.dns["fake-ip-filter"] = config.dns["fake-ip-filter"].filter(
+      (item) => item !== gatewayDomain && item !== "+" + gatewayDomain
+    );
+    config.dns["fake-ip-filter"].unshift(gatewayDomain);
+  }
+
+  return config;
+}
+EOF
+  } > "$output"
+  chmod 600 "$output" 2>/dev/null || true
+}
+
+cmd_clash_routes() {
+  local routes="${1:-$ROUTES_FILE}" output="${2:-$CLASH_ROUTES_FILE}"
+  write_clash_routes_js "$routes" "$output"
+  info "Generated selective-routing override: $output"
+  printf 'Compiled %s route(s) from %s using SOCKS5 port %s.\n' "${#COMPILED_RULES[@]}" "$routes" "$STATE_SOCKS_PORT"
+  cat <<EOF
+In Clash Party:
+  1. Import this JavaScript on the Override page.
+  2. Attach it to the active profile and re-apply the profile.
+  3. Keep mode=Rule and select EasyConnect-SOCKS inside EasyConnect-VPN.
+Do not attach both the direct-only and selective-routing overrides; the latter already includes gateway protection.
+EOF
+}
+
+cmd_clash_info() {
+  cat <<EOF
+Clash Party coexistence workflow:
+
+  1. Keep Clash Party as the only macOS system proxy/TUN controller.
+  2. Run EasyConnect only inside Docker; it exposes loopback SOCKS5/HTTP ports.
+  3. Configure the gateway:
+       easyconnect-mac configure https://vpn.example.com alice
+  4. For SSH/VS Code only, generate the direct-only gateway override:
+       easyconnect-mac clash-direct
+  5. For browsers and other applications, edit $ROUTES_FILE and generate:
+       easyconnect-mac clash-routes
+  6. Import the generated JavaScript in Clash Party → Override, attach it to the active profile, and re-apply.
+
+Generated files:
+  direct-only:       $CLASH_DIRECT_FILE
+  selective routes: $CLASH_ROUTES_FILE
+
+The container's proxy environment is explicitly cleared to avoid recursive use of the host proxy.
+EOF
+}
+
+cmd_diagnose() {
+  ensure_docker
+  ensure_dirs
+  load_state
+
+  printf '%s=== Host ===%s\n' "$C_BOLD" "$C_RESET"
+  uname -a
+  printf 'arch: %s\n' "$(uname -m)"
+  docker version --format 'Docker client={{.Client.Version}} server={{.Server.Version}}' 2>/dev/null || docker version || true
+  printf '\nProxy environment (credentials redacted):\n'
+  env | grep -Ei '^(http|https|all|no)_proxy=' | sed -E 's#(://)[^/@]+@#\1***@#' || true
+  if [[ "$(uname -s)" == "Darwin" ]] && have scutil; then
+    printf '\nmacOS scutil --proxy:\n'
+    scutil --proxy | sed 's/^/  /'
+  fi
+  printf '\nGateway resolution:\n'
+  resolve_gateway_hint
+  scan_proxy_conflicts
+
+  if container_exists; then
+    printf '%s=== Container ===%s\n' "$C_BOLD" "$C_RESET"
+    docker inspect -f 'name={{.Name}} image={{.Config.Image}} status={{.State.Status}} running={{.State.Running}}' "$CONTAINER_NAME" || true
+    docker port "$CONTAINER_NAME" 2>/dev/null || true
+    printf '\nNetwork interfaces and routes:\n'
+    docker exec "$CONTAINER_NAME" sh -lc 'ip addr 2>/dev/null || busybox ifconfig 2>/dev/null || ifconfig; echo ---; ip route 2>/dev/null || route -n 2>/dev/null' 2>/dev/null || true
+    printf '\nProxy variables inside container:\n'
+    docker exec "$CONTAINER_NAME" sh -lc 'env | grep -i _proxy || true' 2>/dev/null || true
+  else
+    printf 'Container does not exist.\n'
+  fi
+
+  printf '\n%sNo VPN password or SSH private-key content was collected.%s\n' "$C_CYAN" "$C_RESET"
+  printf 'Review hostnames and IP addresses before sharing diagnostic output publicly.\n'
+}
+
+cmd_remove() {
+  ensure_docker
+  if container_exists; then
+    docker rm -f "$CONTAINER_NAME" >/dev/null
+    info "Container removed. Persistent EasyConnect data remains in $DATA_DIR"
+  else
+    info "Container does not exist."
+  fi
+}
+
+cmd_purge() {
+  ensure_docker
+  if container_exists; then
+    docker rm -f "$CONTAINER_NAME" >/dev/null
+  fi
+  printf 'This permanently deletes %s. Type DELETE to continue: ' "$BASE_DIR"
+  local answer
+  IFS= read -r answer
+  [[ "$answer" == "DELETE" ]] || die "Cancelled."
+  rm -rf "$BASE_DIR"
+  info "Container and persistent data removed."
+}
+
+main() {
+  local command_name="${1:-help}"
+  shift || true
+
+  case "$command_name" in
+    help|-h|--help) usage; return 0 ;;
+    version|-V|--version) printf '%s\n' "$VERSION"; return 0 ;;
+  esac
+
+  initialize_settings
+
+  case "$command_name" in
+    configure) cmd_configure "$@" ;;
+    show-config) cmd_show_config "$@" ;;
+    routes-init) cmd_routes_init "$@" ;;
+    start) cmd_start "$@" ;;
+    up) cmd_up "$@" ;;
+    stop|down) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    recreate) cmd_recreate "$@" ;;
+    status) cmd_status "$@" ;;
+    open) cmd_open "$@" ;;
+    logs) cmd_logs "$@" ;;
+    test) cmd_test "$@" ;;
+    http-test) cmd_http_test "$@" ;;
+    ssh-config) cmd_ssh_config "$@" ;;
+    clash-direct) cmd_clash_direct "$@" ;;
+    clash-routes) cmd_clash_routes "$@" ;;
+    clash-info) cmd_clash_info "$@" ;;
+    diagnose) cmd_diagnose "$@" ;;
+    remove) cmd_remove "$@" ;;
+    purge) cmd_purge "$@" ;;
+    *) usage; die "Unknown command: $command_name" ;;
+  esac
+}
+
+main "$@"

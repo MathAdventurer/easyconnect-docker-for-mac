@@ -1,0 +1,26 @@
+# Replace <SSH_USER>, host aliases, and IP addresses as needed.
+# Replace 11080 if `easyconnect-mac status` reports a different SOCKS port.
+
+Host vpn-node1
+    HostName 10.50.10.11
+    User <SSH_USER>
+    Port 22
+    ProxyCommand /usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+
+Host vpn-node2
+    HostName 10.50.10.12
+    User <SSH_USER>
+    Port 22
+    ProxyCommand /usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+
+Host vpn-node3
+    HostName 10.60.20.30
+    User <SSH_USER>
+    Port 22
+    ProxyCommand /usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
