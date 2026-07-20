@@ -69,7 +69,7 @@ flowchart LR
 ## 安装
 
 ```bash
-git clone <repository-url>
+git clone git@github.com:MathAdventurer/easyconnect-docker-for-mac.git
 cd easyconnect-docker-for-mac
 ./install.sh
 ```
