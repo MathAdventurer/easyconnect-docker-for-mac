@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Run Sangfor EasyConnect inside Docker on macOS and expose the VPN as **loopback-only SOCKS5/HTTP proxies**, while leaving your existing LAN routes, Sunshine/Moonlight streaming, NAS access, and Clash Party/Mihomo internet proxy intact.
+Run EasyConnect inside Docker on macOS and expose the VPN as **loopback-only SOCKS5/HTTP proxies**, while leaving your existing LAN routes, Sunshine/Moonlight streaming, NAS access, and Clash Party/Mihomo internet proxy intact.
 
 This repository contains only launcher scripts, selective-routing helpers, examples, and documentation. It does **not** bundle EasyConnect binaries or Docker images.
 
