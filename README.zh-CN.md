@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-在 macOS 上把深信服 EasyConnect 运行于 Docker 容器中，并仅向本机暴露 **SOCKS5 / HTTP 代理端口**。这样可以在访问少量公司或校园内网资源的同时，继续保留现有局域网、Sunshine/Moonlight 串流、NAS，以及 Clash Party/Mihomo 的日常代理线路。
+在 macOS 上把EasyConnect 运行于 Docker 容器中，并仅向本机暴露 **SOCKS5 / HTTP 代理端口**。这样可以在访问少量公司或校园内网资源的同时，继续保留现有局域网、Sunshine/Moonlight 串流、NAS，以及 Clash Party/Mihomo 的日常代理线路。
 
 本仓库只包含启动脚本、选择性分流工具、示例和文档，**不包含或再分发 EasyConnect 二进制文件及 Docker 镜像**。
 
